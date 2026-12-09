@@ -195,6 +195,38 @@
     return best;
   }
 
+  /**
+   * 找出横跨主容器底边的其他滚动区。
+   * 成图在主容器底边处被撑高，横跨这条线的元素会被拦腰拉开——普通元素只能补背景，
+   * 但如果它自己也是个滚动区（比如右侧独立滚动的详情面板），就让它跟着逐屏滚，
+   * 把撑高的那段用它自己的内容填上。
+   */
+  function findSidePanels(main, seam) {
+    const W = innerWidth, H = innerHeight;
+    const found = [];
+    for (const el of document.querySelectorAll('body *')) {
+      if (el === main || el.contains(main) || main.contains(el)) continue;
+      if (el.clientHeight < 100 || el.scrollHeight - el.clientHeight < 2) continue;
+      if (!SCROLLABLE.test(getComputedStyle(el).overflowY)) continue;
+      const r = el.getBoundingClientRect();
+      // 必须完整在视口里：露一截的面板，截出来的位置和内容对不上
+      if (r.left < -1 || r.top < -1 || r.right > W + 1 || r.bottom > H + 1) continue;
+      const top = r.top + el.clientTop;
+      if (!(top < seam && top + el.clientHeight > seam)) continue;
+      found.push({ el, r, area: r.width * r.height });
+    }
+    // 嵌套的只留最外层
+    found.sort((a, b) => b.area - a.area);
+    const kept = [];
+    for (const f of found) {
+      if (!kept.some((k) => k.el.contains(f.el) || f.el.contains(k.el))) kept.push(f);
+    }
+    return kept.map(({ el, r }) => ({
+      el,
+      clip: { x: r.left + el.clientLeft, y: r.top + el.clientTop, w: el.clientWidth, h: el.clientHeight },
+    }));
+  }
+
   function stepsFor(totalH, viewH) {
     const steps = [];
     for (let y = 0; y < totalH; y += viewH) steps.push(Math.min(y, Math.max(0, totalH - viewH)));
@@ -220,6 +252,7 @@
       bodyOverflow: body ? body.style.overflow : '',
       container,
       containerTop: container ? container.scrollTop : 0,
+      panels: [],
       hidden: [],
     };
 
@@ -234,7 +267,21 @@
       };
       // 成图会带上容器外的壳子（顶栏、侧栏），所以高度上限要先扣掉壳子占的那部分
       const totalH = Math.min(container.scrollHeight, Math.max(clip.h, maxCssH - (viewH - clip.h)));
-      return { mode: 'element', totalH, viewH, viewW, clip, steps: stepsFor(totalH, clip.h), dpr };
+      const steps = stepsFor(totalH, clip.h);
+      // 成图在容器底边处被撑高这么多，横跨这条线的侧面板也一起撑高，能多露出这么多内容
+      const extra = totalH - clip.h;
+      const panels = extra > 0 ? findSidePanels(container, clip.y + clip.h).map(({ el, clip: c }) => {
+        const h = Math.min(el.scrollHeight, c.h + extra);
+        return { el, top: el.scrollTop, clip: c, totalH: h, steps: stepsFor(h, c.h) };
+      }) : [];
+      fullPageState.panels = panels;
+      // 屏数取最多的那个，主容器不够的屏停在最后的位置上
+      const count = Math.max(steps.length, ...panels.map((p) => p.steps.length));
+      while (steps.length < count) steps.push(steps[steps.length - 1]);
+      return {
+        mode: 'element', totalH, viewH, viewW, clip, steps, dpr,
+        panels: panels.map(({ clip: c, totalH: h, steps: s }) => ({ clip: c, totalH: h, steps: s })),
+      };
     }
 
     const totalH = Math.min(
@@ -261,14 +308,19 @@
       // 应用壳子常常本身就是 fixed 的，滚动容器在它里面——
       // 把它藏了，visibility 会继承下去，后面每一屏都是白的
       if (container && el.contains(container)) continue;
+      if (fullPageState.panels.some((p) => el.contains(p.el))) continue;
       fullPageState.hidden.push([el, el.style.visibility]);
       el.style.visibility = 'hidden';
     }
     return fullPageState.hidden.length;
   }
 
-  function scrollToStep(y) {
+  function scrollToStep(y, i) {
     const container = fullPageState?.container;
+    const panels = fullPageState?.panels || [];
+    for (const p of panels) {
+      p.el.scrollTo({ top: p.steps[Math.min(i ?? 0, p.steps.length - 1)], behavior: 'instant' });
+    }
     // behavior: 'instant' 压过页面的 scroll-behavior: smooth，
     // 否则截图时还在半路上，量到的位置和画面对不上
     if (container) {
@@ -282,7 +334,10 @@
     return new Promise((resolve) => {
       // 两帧 + 一点余量，让懒加载图片和滚动动画落定
       requestAnimationFrame(() => requestAnimationFrame(() => {
-        setTimeout(() => resolve({ y: container ? container.scrollTop : window.scrollY }), 60);
+        setTimeout(() => resolve({
+          y: container ? container.scrollTop : window.scrollY,
+          panelYs: panels.map((p) => p.el.scrollTop),
+        }), 60);
       }));
     });
   }
@@ -294,6 +349,7 @@
     if (document.body) document.body.style.overflow = fullPageState.bodyOverflow;
     for (const [el, vis] of fullPageState.hidden) el.style.visibility = vis;
     fullPageState.container?.scrollTo({ top: fullPageState.containerTop, behavior: 'instant' });
+    for (const p of fullPageState.panels) p.el.scrollTo({ top: p.top, behavior: 'instant' });
     window.scrollTo({ left: fullPageState.scrollX, top: fullPageState.scrollY, behavior: 'instant' });
     fullPageState = null;
     removeHost();
@@ -318,7 +374,7 @@
         sendResponse({ hidden: hideFloating() });
         return false;
       case 'SHOT_SCROLL_TO':
-        scrollToStep(msg.y).then(sendResponse);
+        scrollToStep(msg.y, msg.i).then(sendResponse);
         return true;
       case 'SHOT_RESTORE':
         restore();
