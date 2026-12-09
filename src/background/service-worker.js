@@ -475,9 +475,13 @@ async function captureFullPage(tab, meta, format) {
   const slices = [];
   try {
     for (let i = 0; i < plan.steps.length; i++) {
-      const at = await tellTab(tab.id, { type: 'SHOT_SCROLL_TO', y: plan.steps[i] });
+      const at = await tellTab(tab.id, { type: 'SHOT_SCROLL_TO', y: plan.steps[i], i });
       if (i > 0) await sleep(CAPTURE_INTERVAL_MS);
-      slices.push({ y: at?.y ?? plan.steps[i], dataUrl: await captureVisible(tab.windowId) });
+      slices.push({
+        y: at?.y ?? plan.steps[i],
+        panelYs: at?.panelYs,
+        dataUrl: await captureVisible(tab.windowId),
+      });
       // 第一屏截完再藏吸顶导航（第一屏里的才是页面真实的样子），
       // 否则每一屏都带一条同样的横条，拼出来的长图没法看。
       if (i === 0 && plan.steps.length > 1) await tellTab(tab.id, { type: 'SHOT_HIDE_FLOATING' });
